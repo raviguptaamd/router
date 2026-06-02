@@ -54,6 +54,8 @@ pub struct VllmPDRouter {
     profiling_tasks: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
     /// Intra-node data parallel size for DP-aware routing (automatically enabled when > 1)
     intra_node_data_parallel_size: usize,
+    /// Round-robin counter for DP rank assignment in service discovery mode
+    discovery_dp_rank_counter: std::sync::atomic::AtomicUsize,
     /// KV connector type
     kv_connector: KvConnector,
     /// Mooncake bootstrap info: prefill base_url -> MooncakePrefillInfo
@@ -782,10 +784,23 @@ impl VllmPDRouter {
             self.kv_connector
         );
 
-        let (prefill_base_http, prefill_dp_rank) =
+        let (prefill_base_http, mut prefill_dp_rank) =
             extract_base_http_and_dp_rank(prefill_http, self.intra_node_data_parallel_size);
         let (decode_base_http, decode_dp_rank) =
             extract_base_http_and_dp_rank(decode_http, self.intra_node_data_parallel_size);
+
+        // When using service discovery with DP > 1, addresses lack @rank suffixes.
+        // Generate a round-robin DP rank so the prefill request is pinned to a specific
+        // worker and the decode kv_transfer_params include the matching remote_dp_rank.
+        if prefill_dp_rank.is_none() && self.intra_node_data_parallel_size > 1 {
+            let rank = self.discovery_dp_rank_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % self.intra_node_data_parallel_size;
+            prefill_dp_rank = Some(rank);
+            debug!(
+                "Service-discovery DP rank assignment: prefill_dp_rank={} (intra_node_dp_size={})",
+                rank, self.intra_node_data_parallel_size
+            );
+        }
 
         // Concurrent dispatch: e.g. MoRI-IO WRITE mode
         let is_concurrent_dispatch = matches!(self.kv_connector, KvConnector::MoriIO)
@@ -1570,6 +1585,7 @@ impl VllmPDRouter {
                 profile_timeout_secs: ctx.router_config.profile_timeout_secs,
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
+                discovery_dp_rank_counter: std::sync::atomic::AtomicUsize::new(0),
                 kv_connector,
                 mooncake_prefill_info: Arc::new(Mutex::new(HashMap::new())),
             })
@@ -1658,6 +1674,7 @@ impl VllmPDRouter {
                 profile_timeout_secs: ctx.router_config.profile_timeout_secs,
                 profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
+                discovery_dp_rank_counter: std::sync::atomic::AtomicUsize::new(0),
                 kv_connector,
                 mooncake_prefill_info,
             })

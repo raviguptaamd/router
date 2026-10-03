@@ -707,6 +707,10 @@ impl VllmPDRouter {
     /// no load state, so pinning decode ranks here would replace the engine's
     /// load-aware DP balancer with a load-blind choice. Prefill needs the pin for
     /// prefix-cache affinity and to set `remote_dp_rank` on the decode leg.
+    fn decode_dp_pin_enabled() -> bool {
+        std::env::var("ROUTER_DECODE_DP_PIN").map_or(true, |v| v != "0")
+    }
+
     fn expand_dp_instances(
         instances: Vec<(String, String)>,
         intra_node_data_parallel_size: usize,
@@ -1144,7 +1148,9 @@ impl VllmPDRouter {
             prefill_dp_rank = Some(rank);
         }
         // Pin decode to the SAME rank as prefill (override contract requires it).
-        if prefill_dp_rank.is_some() {
+        // ROUTER_DECODE_DP_PIN=0 (prefill and decode with different DP sizes): leave
+        // the decode rank to the engine's DP balancer; decode reads remote_dp_rank.
+        if prefill_dp_rank.is_some() && Self::decode_dp_pin_enabled() {
             decode_dp_rank = prefill_dp_rank;
         }
 
@@ -1306,7 +1312,10 @@ impl VllmPDRouter {
             .header("X-Request-Id", &request_id); // Same P2P coordination metadata in header
 
         let effective_decode_dp_rank =
-            if decode_dp_rank.is_none() && self.intra_node_data_parallel_size > 1 {
+            if decode_dp_rank.is_none()
+                && self.intra_node_data_parallel_size > 1
+                && Self::decode_dp_pin_enabled()
+            {
                 prefill_dp_rank
             } else {
                 decode_dp_rank
